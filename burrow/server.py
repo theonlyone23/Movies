@@ -15,11 +15,13 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import math
 import mimetypes
 import os
 import re
 import secrets
 import sqlite3
+import stat
 import sys
 import threading
 import time
@@ -137,7 +139,8 @@ class DB:
         have = {r[1] for r in self.conn.execute("PRAGMA table_info(items)")}
         for col, typ in [("mtime", "REAL"), ("media", "TEXT"), ("quality", "INTEGER"),
                          ("dup_of", "INTEGER"), ("meta", "TEXT"), ("art", "TEXT"),
-                         ("ext_id", "TEXT"), ("meta_status", "TEXT")]:
+                         ("ext_id", "TEXT"), ("meta_status", "TEXT"),
+                         ("genres_set", "INTEGER"), ("away", "INTEGER")]:
             if col not in have:
                 self.conn.execute(f"ALTER TABLE items ADD COLUMN {col} {typ}")
         self.conn.commit()
@@ -156,20 +159,40 @@ class DB:
 # --------------------------------------------------------------------------
 # Scanner - works purely from your file names, folders and local .nfo files
 # --------------------------------------------------------------------------
-YEAR_RE = re.compile(r"[\(\[\.\s_-]((?:19|20)\d{2})(?:[\)\]\.\s_-]|$)")
-EP_RE = re.compile(r"[Ss](\d{1,2})[ ._-]*[Ee](\d{1,3})|(\d{1,2})x(\d{2,3})")
+YEAR_RE = re.compile(r"(?<=[\(\[\.\s_-])(?:19|20)\d{2}(?=[\)\]\.\s_-]|$)")
+# "1x02", but not a picture size (1920x1080) or a codec (5.1x264)
+EP_RE = re.compile(r"[Ss](\d{1,2})[ ._-]*[Ee](\d{1,3})|(?<!\d)(\d{1,2})x(?!26[45])(\d{2,3})(?!\d)")
 JUNK_RE = re.compile(
     r"\b(1080p|720p|2160p|4k|bluray|brrip|webrip|web-dl|hdtv|x264|x265|hevc|"
     r"aac|dts|hdr|remux|proper|repack)\b.*$", re.I)
 TRACK_RE = re.compile(r"^(\d{1,3})[\s._-]+(.*)$")
+DISC_RE = re.compile(r"(?:^|[\s._(\[-])(cd|dis[ck]|part|pt)[\s._-]?(\d{1,2})(?=[\s._)\]-]|$)", re.I)
+# Names that only mean something together with their folder: Heat (1995)/Trailer.mkv
+EXTRA_RE = re.compile(r"(?:(?:trailer|teaser|sample|extra|featurette|deleted scene|bonus|interview)s?"
+                      r"|behind the scenes)[\s\d]*|making of\b.*", re.I)
+
+
+def find_year(stem: str) -> re.Match | None:
+    """The release year, which isn't always the first one: "Blade Runner 2049 (2017)"."""
+    years = [m for m in YEAR_RE.finditer(stem) if int(m.group()) <= time.localtime().tm_year + 1]
+    for m in years:
+        if stem[m.start() - 1] in "([":
+            return m
+    pick = None
+    for m in years:   # "Wonder.Woman.1984.2020": the last of several in a row
+        if pick and (m.start() - pick.end() > 1 or stem[pick.end()] == "-"):   # "2008-2013"
+            break
+        pick = m
+    return pick
 
 
 def clean_title(stem: str) -> tuple[str, int | None]:
     year = None
-    m = YEAR_RE.search(stem)
+    m = find_year(stem)
     if m:
-        year = int(m.group(1))
-        stem = stem[: m.start()]
+        year = int(m.group())
+        before = stem[: m.start()]
+        stem = before if before.strip(" ._-[]()") else stem[m.end():]   # "(2019) Parasite"
     stem = JUNK_RE.sub("", stem)
     stem = re.sub(r"[._]+", " ", stem).strip(" -[]()")
     return (stem or "Untitled"), year
@@ -200,7 +223,7 @@ def read_nfo(path: Path) -> dict:
     """Read a Kodi-style .nfo (XML) for genres / plot / title, if present."""
     try:
         root = ET.parse(path).getroot()
-    except (ET.ParseError, OSError):
+    except (ET.ParseError, OSError, ValueError, LookupError):   # broken or unknown encoding
         return {}
     out = {"genres": [g.text.strip() for g in root.iter("genre") if g.text]}
     for tag in ("title", "plot", "year"):
@@ -228,22 +251,71 @@ def norm_key(s) -> str:
     return metadata.norm(str(s or ""))
 
 
+def is_offline(root: Path) -> bool:
+    """Missing or completely empty: most likely a drive that isn't connected."""
+    try:
+        with os.scandir(root) as entries:
+            return next(entries, None) is None
+    except OSError:
+        return True
+
+
+def add_genre(db: DB, item_id: int, genre: str, manual: int):
+    """Add a scanned (0) or looked-up (2) genre, unless the user has edited the list."""
+    db.x("""INSERT OR IGNORE INTO genres (item_id, genre, manual)
+            SELECT ?1, ?2, ?3 WHERE NOT EXISTS (SELECT 1 FROM items WHERE id=?1 AND genres_set=1)
+            AND NOT EXISTS (SELECT 1 FROM genres WHERE item_id=?1 AND manual=1)""",
+         (item_id, genre, manual))
+
+
 class Scanner:
     def __init__(self, db: DB, cfg: dict, on_done=None):
         self.db, self.cfg = db, cfg
         self.running = False
+        self.start_lock = threading.Lock()
+        self.failed: set[str] = set()   # files and folders that couldn't be read
         self.last = None
         self.stamp = 0
         self.on_done = on_done
-        self.show_keys: dict[str, int] = {}
+        self.show_keys: dict[str, list] = {}   # title -> shows with that title
+
+    def media_files(self, folder: Path, exts: set):
+        for base, _, names in os.walk(folder, onerror=self.unreadable):
+            for f in (Path(base, n) for n in names):
+                if f.suffix.lower() in exts and not f.name.startswith("."):
+                    try:
+                        if stat.S_ISREG(f.stat().st_mode):
+                            yield f
+                    except OSError as e:   # no permission, or a link to a missing drive
+                        self.unreadable(e, f)
+
+    def folders(self, parent: Path) -> list[Path]:
+        found = []
+        try:
+            for p in sorted(parent.iterdir()):
+                try:
+                    if stat.S_ISDIR(p.stat().st_mode):
+                        found.append(p)
+                except OSError as e:
+                    self.unreadable(e, p)
+        except OSError as e:
+            self.unreadable(e, parent)
+        return found
+
+    def unreadable(self, e: Exception, path=None):
+        path = str(path or e.filename)
+        self.failed.add(path)
+        print(f"  skipped {ascii(path)}: {ascii(str(e))}")
 
     def media_for(self, f: Path) -> dict:
-        """Technical info for a file; only re-read when the file changed."""
+        """Technical info for a file; what's inside is only re-read when the file changed."""
         st = f.stat()
         row = self.db.q("SELECT media, size, mtime FROM items WHERE path=?", (str(f),))
         if row and row[0]["media"] and row[0]["size"] == st.st_size \
                 and row[0]["mtime"] == st.st_mtime:
-            return json.loads(row[0]["media"])
+            info = json.loads(row[0]["media"])
+            if info.get("probed"):
+                return info
         return describe(str(f), f.name)
 
     def file_fields(self, f: Path, info: dict) -> dict:
@@ -257,11 +329,25 @@ class Scanner:
             if p.is_dir():
                 yield p
 
+    def each(self, files, add, *args):
+        """Add files one by one; a file that can't be read must not stop the scan."""
+        for f in files:
+            try:
+                add(f, *args)
+            except (OSError, ValueError, LookupError, OverflowError) as e:
+                self.unreadable(e, f)
+
     def upsert(self, **f) -> int:
         f.setdefault("sort", sort_key(f["title"]))
-        f["seen_scan"] = self.stamp
-        row = self.db.q("SELECT id FROM items WHERE path=?", (f["path"],))
+        f["seen_scan"], f["away"] = self.stamp, 0
+        row = self.db.q("SELECT id, title, year, meta_status FROM items WHERE path=?", (f["path"],))
         if row:
+            old = row[0]
+            if f["kind"] in ("movie", "show") and old["meta_status"] in ("ok", "notfound") \
+                    and (norm_key(old["title"]), old["year"]) != (norm_key(f["title"]), f["year"]):
+                # Known by another name now: look it up again
+                f.update(meta=None, art=None, ext_id=None, meta_status=None)
+                self.db.x("DELETE FROM genres WHERE item_id=? AND manual=2", (old["id"],))
             sets = ",".join(f"{k}=?" for k in f)
             self.db.x(f"UPDATE items SET {sets} WHERE id=?", (*f.values(), row[0]["id"]))
             return row[0]["id"]
@@ -273,25 +359,40 @@ class Scanner:
     def set_auto_genres(self, item_id, genres):
         self.db.x("DELETE FROM genres WHERE item_id=? AND manual=0", (item_id,))
         for g in {norm_genre(g) for g in genres if g.strip()}:
-            self.db.x("INSERT OR IGNORE INTO genres (item_id, genre) VALUES (?,?)",
-                      (item_id, g))
+            add_genre(self.db, item_id, g, 0)
 
     def scan(self):
-        if self.running:
-            return
-        self.running = True
-        self.stamp = int(time.time())
+        with self.start_lock:
+            if self.running:
+                return
+            self.running = True
+        self.stamp = max(int(time.time()), self.stamp + 1)   # never the same twice
         try:
             self.show_keys = {}
+            self.failed = set()
+            roots = [Path(os.path.expanduser(r)) for kind in ("movies", "tv", "music")
+                     for r in self.cfg["library"].get(kind, [])]
+            offline = {r for r in roots if is_offline(r)}
             self.scan_movies()
             self.scan_tv()
             self.scan_music()
-            # Forget files that disappeared from disk
-            gone = self.db.q("SELECT id FROM items WHERE seen_scan<>?", (self.stamp,))
+            # Forget files that disappeared from disk, but not those on a drive that
+            # isn't connected: their watch progress and genres can't be recovered.
+            offline |= {r for r in roots if is_offline(r)}
+            away = tuple(os.path.join(r, "") for r in (*offline, *self.failed))
+            gone = self.db.q("SELECT id, path, parent_id FROM items WHERE seen_scan<>?", (self.stamp,))
+            keep = [r for r in gone if r["path"] in self.failed or r["path"].startswith(away)]
+            kept = {r["id"] for r in keep} | {r["parent_id"] for r in keep}   # and their shows
             for r in gone:
+                if r["id"] in kept:
+                    self.db.x("UPDATE items SET away=1 WHERE id=?", (r["id"],))
+                    continue
                 self.db.x("DELETE FROM items WHERE id=?", (r["id"],))
                 self.db.x("DELETE FROM genres WHERE item_id=?", (r["id"],))
                 self.db.x("DELETE FROM progress WHERE item_id=?", (r["id"],))
+            if keep:
+                print(f"  kept {len(keep)} items that can't be read right now. If a folder is gone "
+                      "for good, remove it from burrow.json.")
             dedupe(self.db)
             self.last = time.time()
         finally:
@@ -301,100 +402,135 @@ class Scanner:
 
     def scan_movies(self):
         for root in self.roots("movies"):
-            for f in root.rglob("*"):
-                if f.suffix.lower() not in VIDEO_EXT or f.name.startswith("."):
-                    continue
-                title, year = clean_title(f.stem)
-                # "Movie (2001)/movie.mkv" - prefer the folder name if it has a year
-                ft, fy = clean_title(f.parent.name)
-                if f.parent != root and fy and not year:
-                    title, year = ft, fy
-                nfo = {}
-                for cand in (f.with_suffix(".nfo"), f.parent / "movie.nfo"):
-                    if cand.is_file():
-                        nfo = read_nfo(cand)
-                        break
-                iid = self.upsert(
-                    kind="movie", title=nfo.get("title", title),
-                    year=int(nfo["year"]) if str(nfo.get("year", "")).isdigit() else year,
-                    path=str(f), poster=find_image(f.parent, f.stem),
-                    overview=nfo.get("plot"), **self.file_fields(f, self.media_for(f)))
-                self.set_auto_genres(iid, nfo.get("genres", []) + folder_genres(f, root))
+            self.each(self.media_files(root, VIDEO_EXT), self.add_movie, root)
+
+    def add_movie(self, f: Path, root: Path):
+        title, year = clean_title(f.stem)
+        if not year:
+            title, year = self.title_from_folder(f, root, title)
+        nfo = {}
+        extra = any(EXTRA_RE.fullmatch(n) for n in (clean_title(f.stem)[0],
+                                                    *f.relative_to(root).parts[:-1]))
+        for cand in (f.with_suffix(".nfo"), f.parent / "movie.nfo"):
+            if cand.name == "movie.nfo" and extra:   # that one is about the film itself
+                continue
+            if cand.is_file():
+                nfo = read_nfo(cand)
+                break
+        iid = self.upsert(
+            kind="movie", title=nfo.get("title", title),
+            year=int(nfo["year"]) if str(nfo.get("year", "")).isdigit() else year,
+            path=str(f), poster=find_image(f.parent, f.stem),
+            overview=nfo.get("plot"), **self.file_fields(f, self.media_for(f)))
+        self.set_auto_genres(iid, nfo.get("genres", []) + folder_genres(f, root))
+
+    def title_from_folder(self, f: Path, root: Path, title: str) -> tuple[str, int | None]:
+        """Use the folder's name for "Movie (2001)/movie.mkv", trailers and "Movie/CD1.avi"."""
+        part = lambda name: bool(EXTRA_RE.fullmatch(name) or DISC_RE.fullmatch(name))
+        folder, extra = f.parent, bool(EXTRA_RE.fullmatch(title))
+        while folder != root and part(folder.name):
+            extra = extra or bool(EXTRA_RE.fullmatch(folder.name))
+            folder = folder.parent
+        if folder == root or folder.name.lower() in KNOWN_GENRES:
+            return title, None
+        ft, fy = clean_title(folder.name)
+        if extra:
+            return f"{ft} - {title}", fy
+        name = norm_key(DISC_RE.sub("", title))   # "Heat CD1" -> "heat", "CD1" -> ""
+        if name in ("", "movie", "film", "video") or (fy and name == norm_key(ft)):
+            return ft, fy
+        if not fy:
+            return title, None
+        # Several films in one folder, e.g. a trilogy: they keep their own names
+        films = [n for n in os.listdir(f.parent) if Path(n).suffix.lower() in VIDEO_EXT
+                 and not n.startswith(".") and not part(clean_title(Path(n).stem)[0])]
+        return (title, None) if len(films) > 1 else (ft, fy)
 
     def scan_tv(self):
         for root in self.roots("tv"):
-            for show_dir in sorted(p for p in root.iterdir() if p.is_dir()):
+            for show_dir in self.folders(root):
                 genre_from_parent = []
                 shows = [show_dir]
                 # Allow TV/Comedy/Show Name/... layout
                 if show_dir.name.lower() in KNOWN_GENRES:
                     genre_from_parent = [show_dir.name.title()]
-                    shows = sorted(p for p in show_dir.iterdir() if p.is_dir())
-                for sd in shows:
-                    self.scan_show(sd, genre_from_parent)
+                    shows = self.folders(show_dir)
+                self.each(shows, self.scan_show, genre_from_parent)
+        # Files without a number go after the numbered ones in their season, so an
+        # extra can never take the place of a real episode.
+        for show in (x for same in self.show_keys.values() for x in same):
+            for f in show["unnumbered"]:
+                sm = re.search(r"season\s*(\d+)", str(f.parent), re.I)
+                s = int(sm.group(1)) if sm else 1
+                show["last"][s] = show["last"].get(s, 0) + 1
+                self.each([f], self.add_episode, show["id"], s, show["last"][s],
+                          clean_title(f.stem)[0])
 
     def scan_show(self, sd: Path, extra_genres):
-        eps = [f for f in sd.rglob("*")
-               if f.suffix.lower() in VIDEO_EXT and not f.name.startswith(".")]
+        eps = list(self.media_files(sd, VIDEO_EXT))
         if not eps:
             return
         title, year = clean_title(sd.name)
         nfo = read_nfo(sd / "tvshow.nfo") if (sd / "tvshow.nfo").is_file() else {}
         title = nfo.get("title", title)
-        key = norm_key(title)
-        if key in self.show_keys:
-            # Same show in a second folder (e.g. "Show" and "Show (2019)"):
-            # merge its episodes into the first one instead of listing it twice.
-            show_id = self.show_keys[key]
+        # Same show in a second folder (e.g. "Show" and "Show (2019)"): merge its episodes
+        # into the first one instead of listing it twice. Two different years are a remake.
+        same = self.show_keys.setdefault(norm_key(title), [])
+        match = next((x for x in same if not year or not x["year"] or x["year"] == year), None)
+        if match:
+            match["year"] = match["year"] or year
         else:
             show_id = self.upsert(kind="show", title=title, year=year,
                                   path=str(sd), poster=find_image(sd),
                                   overview=nfo.get("plot"))
-            self.show_keys[key] = show_id
+            match = {"id": show_id, "year": year, "last": {}, "unnumbered": []}
+            same.append(match)
             self.set_auto_genres(show_id, nfo.get("genres", []) + extra_genres)
-        for i, f in enumerate(sorted(eps)):
+        for f in sorted(eps):
             m = EP_RE.search(f.stem)
-            if m:
-                s, e = (int(m.group(1)), int(m.group(2))) if m.group(1) \
-                    else (int(m.group(3)), int(m.group(4)))
-                rest = f.stem[m.end():]
-                ep_title = clean_title(rest)[0] if clean_title(rest)[0] != "Untitled" \
-                    else f"Episode {e}"
-            else:
-                sm = re.search(r"season\s*(\d+)", str(f.parent), re.I)
-                s, e, ep_title = (int(sm.group(1)) if sm else 1), i + 1, clean_title(f.stem)[0]
-            self.upsert(kind="episode", title=ep_title, path=str(f), parent_id=show_id,
-                        season=s, episode=e, sort=f"{s:04d}{e:04d}",
-                        **self.file_fields(f, self.media_for(f)))
+            if not m:
+                match["unnumbered"].append(f)
+                continue
+            s, e = (int(m.group(1)), int(m.group(2))) if m.group(1) \
+                else (int(m.group(3)), int(m.group(4)))
+            title = clean_title(f.stem[m.end():])[0]
+            match["last"][s] = max(e, match["last"].get(s, 0))
+            self.each([f], self.add_episode, match["id"], s, e,
+                      title if title != "Untitled" else f"Episode {e}")
+
+    def add_episode(self, f: Path, show_id: int, s: int, e: int, title: str):
+        self.upsert(kind="episode", title=title, path=str(f), parent_id=show_id,
+                    season=s, episode=e, sort=f"{s:04d}{e:04d}",
+                    **self.file_fields(f, self.media_for(f)))
 
     def scan_music(self):
         for root in self.roots("music"):
-            for f in root.rglob("*"):
-                if f.suffix.lower() not in AUDIO_EXT or f.name.startswith("."):
-                    continue
-                rel = f.relative_to(root).parts
-                genre = [p for p in rel[:-1] if p.lower() in KNOWN_GENRES]
-                parts = [p for p in rel[:-1] if p.lower() not in KNOWN_GENRES]
-                artist = parts[0] if len(parts) >= 1 else "Unknown Artist"
-                album = parts[1] if len(parts) >= 2 else "Singles"
-                m = TRACK_RE.match(f.stem)
-                no, name = (int(m.group(1)), m.group(2)) if m else (None, f.stem)
-                name = re.sub(r"[._]+", " ", name).strip()
-                info = self.media_for(f)
-                # Tags inside the file beat folder names
-                tags = info.get("tags", {})
-                artist = tags.get("album_artist") or tags.get("artist") or artist
-                album = tags.get("album") or album
-                name = tags.get("title") or name
-                tn = re.match(r"\d+", tags.get("track", ""))
-                no = int(tn.group()) if tn else no
-                if tags.get("genre"):
-                    genre += [g.strip() for g in re.split(r"[;/,]", tags["genre"]) if g.strip()]
-                iid = self.upsert(kind="track", title=name, path=str(f), artist=artist,
-                                  album=album, track_no=no, poster=find_image(f.parent),
-                                  sort=f"{artist.lower()}|{album.lower()}|{no or 0:04d}",
-                                  **self.file_fields(f, info))
-                self.set_auto_genres(iid, [g.title() if g.islower() else g for g in genre])
+            self.each(self.media_files(root, AUDIO_EXT), self.add_track, root)
+
+    def add_track(self, f: Path, root: Path):
+        rel = f.relative_to(root).parts
+        genre = [p for p in rel[:-1] if p.lower() in KNOWN_GENRES]
+        parts = [p for p in rel[:-1] if p.lower() not in KNOWN_GENRES]
+        artist = parts[0] if len(parts) >= 1 else "Unknown Artist"
+        album = parts[1] if len(parts) >= 2 else "Singles"
+        m = TRACK_RE.match(f.stem)
+        no, name = (int(m.group(1)), m.group(2)) if m else (None, f.stem)
+        name = re.sub(r"[._]+", " ", name).strip()
+        info = self.media_for(f)
+        # Tags inside the file beat folder names
+        tags = info.get("tags", {})
+        artist = tags.get("album_artist") or tags.get("artist") or artist
+        album = tags.get("album") or album
+        name = tags.get("title") or name
+        tn = re.match(r"\d+", tags.get("track", ""))
+        no = int(tn.group()) if tn else no
+        if tags.get("genre"):
+            genre += [g.strip() for g in re.split(r"[;/,]", tags["genre"]) if g.strip()]
+        iid = self.upsert(kind="track", title=name, path=str(f), artist=artist,
+                          album=album, track_no=no, poster=find_image(f.parent),
+                          sort=f"{artist.lower()}|{album.lower()}|{no or 0:04d}",
+                          **self.file_fields(f, info))
+        self.set_auto_genres(iid, [g.title() if g.islower() else g for g in genre])
 
 
 # --------------------------------------------------------------------------
@@ -402,8 +538,22 @@ class Scanner:
 # (highest resolution, then HDR, then most audio channels, then biggest file)
 # stays in the library; the others are hidden. Files are never deleted.
 # --------------------------------------------------------------------------
+def disc_no(r: dict) -> int | None:
+    """2 for "Heat (1995) CD2.avi": the other half of a film, not another copy."""
+    m = DISC_RE.search(Path(r["path"]).stem)
+    if m and norm_key("".join(m.groups())) not in norm_key(r["title"]):   # not "Dune Part 2"
+        return int(m.group(2))
+    return disc_folder(r)
+
+
+def disc_folder(r: dict) -> int | None:
+    """2 for Album/CD2/01 - Intro.mp3"""
+    m = DISC_RE.fullmatch(Path(r["path"]).parent.name)
+    return int(m.group(2)) if m else None
+
+
 def dedupe(db: DB):
-    rows = db.q("""SELECT id, kind, title, year, parent_id, season, episode, artist,
+    rows = db.q("""SELECT id, path, away, track_no, kind, title, year, parent_id, season, episode, artist,
                           album, ext_id, quality, size FROM items
                    WHERE kind IN ('movie','episode','track')""")
     groups: dict[tuple, list] = {}
@@ -414,33 +564,40 @@ def dedupe(db: DB):
     for r in rows:
         if r["kind"] == "movie":
             if r["ext_id"]:
-                key = ("m", r["ext_id"])
+                key = ("id", r["ext_id"], disc_no(r))
             else:
                 t = norm_key(r["title"])
                 y = r["year"]
                 if not y and len(years_for_title.get(t, ())) == 1:
                     y = next(iter(years_for_title[t]))   # "Inception" == "Inception (2010)"
-                key = ("m", t, y)
+                key = ("m", t, y, disc_no(r))
         elif r["kind"] == "episode":
             key = ("e", r["parent_id"], r["season"], r["episode"])
         else:
-            key = ("t", norm_key(r["artist"]), norm_key(r["album"]), norm_key(r["title"]))
+            key = ("t", norm_key(r["artist"]), norm_key(r["album"]), norm_key(r["title"]),
+                   disc_folder(r))
         groups.setdefault(key, []).append(r)
     # ext_id groups and title groups can describe the same film: fold them together
     by_title = {}
     for key, members in list(groups.items()):
-        if key[0] == "m" and len(key) == 2:
+        if key[0] == "id":
             for m in members:
-                by_title[(norm_key(m["title"]), m["year"])] = key
+                by_title[(norm_key(m["title"]), m["year"], key[2])] = key
     for key in list(groups):
-        if key[0] == "m" and len(key) == 3 and (key[1], key[2]) in by_title:
-            groups[by_title[(key[1], key[2])]] += groups.pop(key)
+        if key[0] == "m" and key[1:] in by_title:
+            groups[by_title[key[1:]]] += groups.pop(key)
+        elif key[0] == "t":   # one album can have two songs with the same name
+            numbers = sorted({t["track_no"] for t in groups[key] if t["track_no"]})
+            if len(numbers) > 1:
+                for t in groups.pop(key):
+                    groups.setdefault(key + (t["track_no"] or numbers[0],), []).append(t)
 
     hide = {}
     for members in groups.values():
         if len(members) < 2:
             continue
-        best = max(members, key=lambda m: (m["quality"] or 0, m["size"] or 0, -m["id"]))
+        # A copy on a disconnected drive must not hide one you can play
+        best = max(members, key=lambda m: (not m["away"], m["quality"] or 0, m["size"] or 0, -m["id"]))
         for m in members:
             if m is not best:
                 hide[m["id"]] = best["id"]
@@ -488,20 +645,23 @@ class MetaWorker:
             return 0
         return len(self.todo()) + len(self.albums_todo())
 
-    def save(self, ids, meta, status):
+    def save(self, ids, meta, status, looked_up=None):
+        """looked_up: the (title, year) that was searched for; skipped if a scan changed it since."""
         art = None
         if meta and meta.get("image"):
             dest = self.cache / f"{meta['ext_id'].replace(':', '-')}.jpg"
             if dest.exists() or self.lookup.download(meta["image"], dest):
                 art = str(dest)
         for iid in ids:
+            if looked_up and not self.db.q("SELECT 1 FROM items WHERE id=? AND title IS ? AND year IS ?",
+                                           (iid, *looked_up)):
+                continue
             self.db.x("UPDATE items SET meta=?, art=?, ext_id=?, meta_status=? WHERE id=?",
                       (json.dumps(meta) if meta else None, art,
                        meta.get("ext_id") if meta else None, status, iid))
             self.db.x("DELETE FROM genres WHERE item_id=? AND manual=2", (iid,))
             for g in (meta or {}).get("genres", []):
-                self.db.x("INSERT OR IGNORE INTO genres (item_id, genre, manual) VALUES (?,?,2)",
-                          (iid, g))
+                add_genre(self.db, iid, g, 2)
 
     def run(self):
         with self.busy:
@@ -511,7 +671,8 @@ class MetaWorker:
                     try:
                         meta = (self.lookup.movie if r["kind"] == "movie"
                                 else self.lookup.show)(r["title"], r["year"])
-                        self.save([r["id"]], meta, "ok" if meta else "notfound")
+                        self.save([r["id"]], meta, "ok" if meta else "notfound",
+                                  (r["title"], r["year"]))
                     except Exception as e:   # network down etc.: try again next scan
                         print(f"  info lookup failed for {r['title']!r}: {e}")
                         continue   # leave it for next time
@@ -551,7 +712,7 @@ class App:
 def item_out(app: App, r: dict) -> dict:
     r = dict(r)
     r["file"] = os.path.basename(r.pop("path", "") or "")
-    for k in ("seen_scan", "mtime", "quality", "ext_id"):
+    for k in ("seen_scan", "mtime", "quality", "ext_id", "genres_set", "away"):
         r.pop(k, None)
     r["media"] = json.loads(r["media"]) if r.get("media") else {}
     r["media"].pop("tags", None)
@@ -593,13 +754,14 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def body_json(self):
-        n = int(self.headers.get("Content-Length") or 0)
-        if n > 1_000_000:
-            return {}
         try:
-            return json.loads(self.rfile.read(n) or b"{}")
-        except json.JSONDecodeError:
+            n = int(self.headers.get("Content-Length") or 0)
+            if not 0 < n <= 1_000_000:
+                return {}
+            data = json.loads(self.rfile.read(n))
+        except (ValueError, RecursionError):   # bad length, bad UTF-8 or bad JSON
             return {}
+        return data if isinstance(data, dict) else {}
 
     def authed(self) -> bool:
         if not self.app.cfg.get("password"):
@@ -607,6 +769,15 @@ class Handler(BaseHTTPRequestHandler):
         cookie = self.headers.get("Cookie", "")
         m = re.search(r"burrow=([0-9a-f]+)", cookie)
         return bool(m) and hmac.compare_digest(m.group(1), self.app.token())
+
+    def from_other_site(self) -> bool:
+        """Browsers say where a request comes from: other websites can't press our buttons."""
+        site = self.headers.get("Sec-Fetch-Site")
+        if site:
+            return site in ("cross-site", "same-site")
+        # Not sent over plain http to another device; compare the addresses instead
+        origin = self.headers.get("Origin")
+        return bool(origin) and origin.partition("://")[2] != self.headers.get("Host")
 
     def security_headers(self):
         self.send_header("X-Content-Type-Options", "nosniff")
@@ -622,7 +793,10 @@ class Handler(BaseHTTPRequestHandler):
 
     # ---------- routing ----------
     def do_GET(self):
-        url = urlparse(self.path)
+        try:
+            url = urlparse(self.path)
+        except ValueError:
+            return self.send_error(400)
         path, qs = url.path, parse_qs(url.query)
         if path.startswith("/api/"):
             if path == "/api/status":
@@ -639,10 +813,15 @@ class Handler(BaseHTTPRequestHandler):
         return self.serve_static(path)
 
     def do_POST(self):
-        path = urlparse(self.path).path
+        try:
+            path = urlparse(self.path).path
+        except ValueError:
+            return self.send_error(400)
+        if self.from_other_site():
+            return self.send_json({"error": "not allowed from another site"}, 403)
         if path == "/api/login":
             pw = str(self.body_json().get("password", ""))
-            if hmac.compare_digest(pw.encode(), str(self.app.cfg.get("password")).encode()):
+            if hmac.compare_digest(pw.encode("utf-8", "replace"), str(self.app.cfg.get("password")).encode()):
                 body = b'{"ok":true}'
                 self.send_response(200)
                 self.send_header("Set-Cookie",
@@ -663,14 +842,19 @@ class Handler(BaseHTTPRequestHandler):
             threading.Thread(target=self.app.scanner.scan, daemon=True).start()
             return self.send_json({"ok": True})
 
-        m = re.fullmatch(r"/api/items/(\d+)/progress", path)
+        m = re.fullmatch(r"/api/items/(\d{1,18})/progress", path)
         if m:
+            try:
+                position, duration = float(data["position"]), float(data["duration"])
+            except (KeyError, TypeError, ValueError, OverflowError):
+                position = duration = math.nan
+            if not (math.isfinite(position) and math.isfinite(duration)):
+                return self.send_json({"error": "position and duration must be numbers"}, 400)
             db.x("INSERT OR REPLACE INTO progress VALUES (?,?,?,?)",
-                 (int(m.group(1)), float(data.get("position", 0)),
-                  float(data.get("duration", 0)), time.time()))
+                 (int(m.group(1)), position, duration, time.time()))
             return self.send_json({"ok": True})
 
-        m = re.fullmatch(r"/api/items/(\d+)/(refresh|clearinfo)", path)
+        m = re.fullmatch(r"/api/items/(\d{1,18})/(refresh|clearinfo)", path)
         if m:
             iid, action = int(m.group(1)), m.group(2)
             rows = db.q("SELECT kind, artist, album FROM items WHERE id=?", (iid,))
@@ -690,10 +874,14 @@ class Handler(BaseHTTPRequestHandler):
             self.app.meta.kick()
             return self.send_json({"ok": True})
 
-        m = re.fullmatch(r"/api/items/(\d+)/genres", path)
+        m = re.fullmatch(r"/api/items/(\d{1,18})/genres", path)
         if m:
             iid = int(m.group(1))
-            genres = {norm_genre(str(g))[:40] for g in data.get("genres", []) if str(g).strip()}
+            if not isinstance(data.get("genres"), list):
+                return self.send_json({"error": "genres must be a list"}, 400)
+            names = [str(g).encode("utf-8", "ignore").decode() for g in data["genres"]]
+            genres = {norm_genre(g)[:40] for g in names if g.strip()}
+            db.x("UPDATE items SET genres_set=1 WHERE id=?", (iid,))
             db.x("DELETE FROM genres WHERE item_id=?", (iid,))
             for g in genres:   # the user's list replaces scanned + looked-up genres
                 db.x("INSERT INTO genres (item_id, genre, manual) VALUES (?,?,1)", (iid, g))
@@ -756,7 +944,7 @@ class Handler(BaseHTTPRequestHandler):
                                    "scanning": self.app.scanner.running,
                                    "last_scan": self.app.scanner.last})
 
-        m = re.fullmatch(r"/api/items/(\d+)", path)
+        m = re.fullmatch(r"/api/items/(\d{1,18})", path)
         if m:
             rows = db.q("SELECT * FROM items WHERE id=?", (int(m.group(1)),))
             if not rows:
@@ -796,7 +984,7 @@ class Handler(BaseHTTPRequestHandler):
 
     # ---------- files ----------
     def serve_item_file(self, path):
-        m = re.fullmatch(r"/(media|poster)/(\d+)", path)
+        m = re.fullmatch(r"/(media|poster)/(\d{1,18})", path)
         if not m:
             return self.send_error(404)
         rows = self.app.db.q("SELECT path, poster, art, kind FROM items WHERE id=?", (int(m.group(2)),))
@@ -812,9 +1000,13 @@ class Handler(BaseHTTPRequestHandler):
     def serve_static(self, path):
         if path in ("", "/"):
             path = "/index.html"
-        target = (STATIC_DIR / path.lstrip("/")).resolve()
-        if STATIC_DIR not in target.parents or not target.is_file():
-            target = STATIC_DIR / "index.html"
+        target = STATIC_DIR / "index.html"
+        try:
+            wanted = (STATIC_DIR / path.lstrip("/")).resolve()
+            if STATIC_DIR in wanted.parents and wanted.is_file():
+                target = wanted
+        except (OSError, ValueError):   # not a possible file name
+            pass
         self.send_file(str(target))
 
     def send_file(self, fpath, cache=False):
@@ -823,11 +1015,14 @@ class Handler(BaseHTTPRequestHandler):
         if fpath.lower().endswith(".mkv"):
             ctype = "video/webm"  # lets Chromium-based browsers try to play it
         start, end = 0, size - 1
-        rng = self.headers.get("Range")
+        # no file is longer than 18 digits, and Python refuses to convert huge numbers
+        rng = re.sub(r"\d{19,}", "9" * 18, self.headers.get("Range") or "")
         status = HTTPStatus.OK
         if rng:
             m = re.match(r"bytes=(\d*)-(\d*)", rng)
-            if m:
+            # "5-2" and "-" are not valid ranges: send the whole file, as the standard says
+            if m and (m.group(1) or m.group(2)) \
+                    and not (m.group(1) and m.group(2) and int(m.group(2)) < int(m.group(1))):
                 if m.group(1):
                     start = int(m.group(1))
                     if m.group(2):

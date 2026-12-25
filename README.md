@@ -46,7 +46,9 @@ Music/
   Jazz/Artist Name/Album Name/01 - Song.mp3
 ```
 
-Genres come from (1) genre folder names, (2) `.nfo` files, or (3) adding them yourself on any title's page.
+Genres come from (1) genre folder names, (2) `.nfo` files, or (3) adding them yourself on any title's page. Once you edit a title's genres yourself, your list stays as it is.
+
+**External drives:** if a folder in `burrow.json` is missing or completely empty when Burrow scans, it assumes the drive isn't connected and keeps those titles, your progress and your genres. If the folder is gone for good, remove it from `burrow.json` and rescan.
 
 ## Watching on other devices (phone, TV, laptop)
 

@@ -182,7 +182,7 @@ async function openItem(id) {
       it.info.rating ? `★ ${it.info.rating}` : null,
       mins(it.info.runtime || (it.media.duration ? Math.round(it.media.duration / 60) : 0)) || null,
       it.kind === "show" ? `${it.episodes.length} episodes` : null,
-      it.info.network, it.info.director ? `Directed by ${esc(it.info.director)}` : null].filter(Boolean).join(" · ")}</p>
+      esc(it.info.network), it.info.director ? `Directed by ${esc(it.info.director)}` : null].filter(Boolean).join(" · ")}</p>
     ${it.kind === "movie" ? badges(it.media) : ""}
     ${it.overview ? `<p class="overview">${esc(it.overview)}</p>` : ""}
     <div class="chips" id="gchips"></div>
@@ -280,7 +280,12 @@ function saveProgress(force) {
   const now = Date.now();
   if (!force && now - lastSave < 5000) return;
   lastSave = now;
-  api(`/api/items/${current.id}/progress`, { position: video.currentTime, duration: video.duration }).catch(() => {});
+  const p = { position: video.currentTime, duration: video.duration };
+  // keep the open page in step, so pressing Play again resumes from here
+  const ep = queue.find((e) => e.id === current.id);
+  current.progress = p;
+  if (ep) ep.progress = p;
+  return api(`/api/items/${current.id}/progress`, p).catch(() => {});
 }
 video.ontimeupdate = () => saveProgress(false);
 video.onpause = () => saveProgress(true);
@@ -290,11 +295,13 @@ video.onended = () => {
   if (i >= 0 && queue[i + 1]) playVideo({ ...queue[i + 1], show_title: current.show_title }, true, queue);
 };
 function closePlayer() {
-  saveProgress(true);
+  const it = current, saved = saveProgress(true);
   video.pause(); video.removeAttribute("src"); video.load();
   $("#player").classList.add("hidden");
   current = null;
-  route().then(() => {
+  Promise.resolve(saved).then(route).then(() => {
+    // draw the details again so they offer Resume / Start over
+    if (it?.kind === "movie" && !$("#modal").classList.contains("hidden")) return openItem(it.id);
     if (!$("#modal").classList.contains("hidden"))
       ($("#sheet #play") || $("#sheet [data-ep]") || $("#sheet .close"))?.focus();
   });

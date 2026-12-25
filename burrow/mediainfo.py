@@ -128,14 +128,14 @@ NAME_HINTS = [
     (re.compile(r"\b(x265|h\.?265|hevc)\b", re.I), ("video_codec", "HEVC")),
     (re.compile(r"\b(x264|h\.?264|avc)\b", re.I), ("video_codec", "H.264")),
     (re.compile(r"\bav1\b", re.I), ("video_codec", "AV1")),
-    (re.compile(r"\b7[ ._]1\b"), ("audio_layout", "7.1")),
-    (re.compile(r"\b5[ ._]1\b"), ("audio_layout", "5.1")),
+    (re.compile(r"(?<!\d)7[ ._]1\b"), ("audio_layout", "7.1")),
+    (re.compile(r"(?<!\d)5[ ._]1\b"), ("audio_layout", "5.1")),
     (re.compile(r"\batmos\b", re.I), ("audio_codec", "Atmos")),
     (re.compile(r"\btruehd\b", re.I), ("audio_codec", "Dolby TrueHD")),
     (re.compile(r"\bdts[ ._-]?hd([ ._-]?ma)?\b", re.I), ("audio_codec", "DTS-HD MA")),
     (re.compile(r"\bdts\b", re.I), ("audio_codec", "DTS")),
     (re.compile(r"\b(ddp|eac3|dd\+)", re.I), ("audio_codec", "Dolby Digital+")),
-    (re.compile(r"\b(ac3|dd)\b", re.I), ("audio_codec", "Dolby Digital")),
+    (re.compile(r"\b(ac3|dd(?=[257]?\b))", re.I), ("audio_codec", "Dolby Digital")),
 ]
 
 
