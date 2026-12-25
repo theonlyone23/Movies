@@ -18,6 +18,7 @@ import json
 import re
 import threading
 import time
+import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -109,9 +110,11 @@ def label(e: dict) -> str:
 
 
 def norm(s: str | None) -> str:
-    s = (s or "").lower().replace("&", "and")
-    s = re.sub(r"^(the|a|an)\s+", "", s)
-    return re.sub(r"[^a-z0-9]+", "", s)
+    """Compare titles by letters and digits only, in any alphabet; "Amélie" == "amelie"."""
+    s = unicodedata.normalize("NFKD", s or "").casefold().replace("&", "and")
+    s = re.sub(r"^(the|a|an)\s+", "", re.sub(r"[\u0300-\u036f]", "", s))
+    # drop punctuation, spaces and symbols, unless that is all there is ("???")
+    return "".join(c for c in s if unicodedata.category(c)[0] not in "PZSC") or s.strip()
 
 
 class Lookup:
